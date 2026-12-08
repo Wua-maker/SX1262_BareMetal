@@ -1,68 +1,40 @@
-# Prerequisites
-*.d
+#ifndef SX1262_BAREMETAL_H
+#define SX1262_BAREMETAL_H
 
-# Compiled Object files
-*.slo
-*.lo
-*.o
-*.obj
+#include <Arduino.h>
 
-# Precompiled Headers
-*.gch
-*.pch
+class SX1262_BareMetal {
+public:
+  // 建構子：傳入 6 支腳位 (MOSI, MISO, SCK, NSS, RST, BUSY)
+  SX1262_BareMetal(uint8_t mosi, uint8_t miso, uint8_t sck, uint8_t nss, uint8_t rst, uint8_t busy);
 
-# Linker files
-*.ilk
+  // 初始化 LoRa 模組 (預設台灣 AS923 923.2 MHz, SF9, BW 125kHz, CR 4/7, SyncWord 0x1424)
+  bool begin(float freqMHz = 923.2, uint8_t sf = 9, uint8_t bw = 0x04, uint8_t cr = 0x03, int8_t txPowerDbm = 22);
 
-# Debugger Files
-*.pdb
+  // 進入連續接收模式
+  void startReceive();
 
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
-*.so.*
+  // 輪詢檢查是否收到封包（收到回傳封包長度 > 0，無資料回傳 0，CRC 錯誤回傳 -1）
+  int receivePacket(uint8_t* buffer, uint8_t maxLen, float* rssi = nullptr, float* snr = nullptr);
+  int receiveString(String& outStr, float* rssi = nullptr, float* snr = nullptr);
 
-# Fortran module files
-*.mod
-*.smod
+  // 發送封包（發送完成後自動切回連續接收模式）
+  bool transmitPacket(const uint8_t* data, uint8_t len, uint32_t timeoutMs = 2000);
+  bool transmitString(const String& text, uint32_t timeoutMs = 2000);
 
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
+  // 讀取晶片 SyncWord 暫存器 (0x0740) 用於硬體連線自檢
+  uint16_t readSyncWord();
 
-# Executables
-*.exe
-*.out
-*.app
+private:
+  uint8_t _mosi, _miso, _sck, _nss, _rst, _busy;
 
-# Build directories
-[Bb]uild/
-[Bb]uild-*/
-cmake-build-*/
+  bool waitBusy(uint32_t timeoutMs = 100);
+  uint8_t spiTransfer(uint8_t outByte);
+  void writeCommand(uint8_t cmd, const uint8_t* data, uint8_t len);
+  void readCommand(uint8_t cmd, uint8_t* data, uint8_t len);
+  void writeRegister(uint16_t addr, const uint8_t* data, uint8_t len);
+  void readRegister(uint16_t addr, uint8_t* data, uint8_t len);
+  void setPacketLength(uint8_t payloadLen);
+};
 
-# CMake generated files
-CMakeFiles/
-CMakeCache.txt
-cmake_install.cmake
-Makefile
-install_manifest.txt
-compile_commands.json
-
-# Temporary files
-*.tmp
-*.log
-*.bak
-*.swp
-
-# vcpkg
-vcpkg_installed/
-
-# debug information files
-*.dwo
-
-# test output & cache
-Testing/
-.cache/
+#endif
