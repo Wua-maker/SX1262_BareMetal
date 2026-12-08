@@ -1,0 +1,32 @@
+#include <SX1262_BareMetal.h>
+
+// 腳位順序: MOSI, MISO, SCK, NSS, RST, BUSY
+SX1262_BareMetal lora(2, 3, 4, 5, 10, 11);
+uint32_t counter = 0;
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+
+  // 初始化: 923.2 MHz, SF9, BW 125kHz (0x04), CR 4/7 (0x03), 發射功率 14 dBm
+  if (lora.begin(923.2, 9, 0x04, 0x03, 14)) {
+    Serial.println("SX1262 發射端初始化成功！");
+  } else {
+    Serial.println("SX1262 初始化失敗，請檢查接線！");
+    while (1);
+  }
+}
+
+void loop() {
+  String payload = "Node01,Temp:26.5,Count:" + String(counter++);
+  Serial.print("發送封包: ");
+  Serial.println(payload);
+
+  if (lora.transmitString(payload)) {
+    Serial.println(" -> 發送完成");
+  } else {
+    Serial.println(" -> 發送超時");
+  }
+
+  delay(3000);
+}
