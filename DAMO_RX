@@ -1,0 +1,322 @@
+#include "SX1262_BareMetal.h"
+
+// SX1262 Opcodes
+#define CMD_SET_STANDBY             0x80
+#define CMD_SET_RX                  0x82
+#define CMD_SET_TX                  0x83
+#define CMD_SET_PACKET_TYPE         0x8A
+#define CMD_SET_RF_FREQUENCY        0x86
+#define CMD_SET_PA_CONFIG           0x95
+#define CMD_SET_TX_PARAMS           0x8E
+#define CMD_SET_BUFFER_BASE_ADDR    0x8F
+#define CMD_SET_MODULATION_PARAMS   0x8B
+#define CMD_SET_PACKET_PARAMS       0x8C
+#define CMD_SET_DIO_IRQ_PARAMS      0x08
+#define CMD_GET_IRQ_STATUS          0x12
+#define CMD_CLR_IRQ_STATUS          0x02
+#define CMD_GET_RX_BUFFER_STATUS    0x13
+#define CMD_GET_PACKET_STATUS       0x14
+#define CMD_WRITE_BUFFER            0x0E
+#define CMD_READ_BUFFER             0x1E
+#define CMD_WRITE_REGISTER          0x0D
+#define CMD_READ_REGISTER           0x1D
+#define CMD_SET_DIO2_AS_RF_SWITCH   0x9D
+#define CMD_SET_REGULATOR_MODE      0x96
+#define CMD_CALIBRATE               0x89
+
+SX1262_BareMetal::SX1262_BareMetal(uint8_t mosi, uint8_t miso, uint8_t sck, uint8_t nss, uint8_t rst, uint8_t busy)
+  : _mosi(mosi), _miso(miso), _sck(sck), _nss(nss), _rst(rst), _busy(busy) {}
+
+bool SX1262_BareMetal::waitBusy(uint32_t timeoutMs) {
+  uint32_t start = millis();
+  while (digitalRead(_busy) == HIGH) {
+    if (millis() - start > timeoutMs) {
+      return false;
+    }
+    delayMicroseconds(10);
+  }
+  return true;
+}
+
+uint8_t SX1262_BareMetal::spiTransfer(uint8_t outByte) {
+  uint8_t inByte = 0;
+  for (int i = 7; i >= 0; i--) {
+    digitalWrite(_mosi, (outByte >> i) & 0x01);
+    delayMicroseconds(2);
+    digitalWrite(_sck, HIGH);
+    delayMicroseconds(2);
+    if (digitalRead(_miso)) {
+      inByte |= (1 << i);
+    }
+    digitalWrite(_sck, LOW);
+  }
+  return inByte;
+}
+
+void SX1262_BareMetal::writeCommand(uint8_t cmd, const uint8_t* data, uint8_t len) {
+  waitBusy();
+  digitalWrite(_nss, LOW);
+  delayMicroseconds(5);
+  spiTransfer(cmd);
+  for (uint8_t i = 0; i < len; i++) {
+    spiTransfer(data[i]);
+  }
+  delayMicroseconds(5);
+  digitalWrite(_nss, HIGH);
+  waitBusy();
+}
+
+void SX1262_BareMetal::readCommand(uint8_t cmd, uint8_t* data, uint8_t len) {
+  waitBusy();
+  digitalWrite(_nss, LOW);
+  delayMicroseconds(5);
+  spiTransfer(cmd);
+  spiTransfer(0x00); // Status NOP
+  for (uint8_t i = 0; i < len; i++) {
+    data[i] = spiTransfer(0x00);
+  }
+  delayMicroseconds(5);
+  digitalWrite(_nss, HIGH);
+  waitBusy();
+}
+
+void SX1262_BareMetal::writeRegister(uint16_t addr, const uint8_t* data, uint8_t len) {
+  waitBusy();
+  digitalWrite(_nss, LOW);
+  delayMicroseconds(5);
+  spiTransfer(CMD_WRITE_REGISTER);
+  spiTransfer((addr >> 8) & 0xFF);
+  spiTransfer(addr & 0xFF);
+  for (uint8_t i = 0; i < len; i++) {
+    spiTransfer(data[i]);
+  }
+  delayMicroseconds(5);
+  digitalWrite(_nss, HIGH);
+  waitBusy();
+}
+
+void SX1262_BareMetal::readRegister(uint16_t addr, uint8_t* data, uint8_t len) {
+  waitBusy();
+  digitalWrite(_nss, LOW);
+  delayMicroseconds(5);
+  spiTransfer(CMD_READ_REGISTER);
+  spiTransfer((addr >> 8) & 0xFF);
+  spiTransfer(addr & 0xFF);
+  spiTransfer(0x00); // Status NOP
+  for (uint8_t i = 0; i < len; i++) {
+    data[i] = spiTransfer(0x00);
+  }
+  delayMicroseconds(5);
+  digitalWrite(_nss, HIGH);
+  waitBusy();
+}
+
+uint16_t SX1262_BareMetal::readSyncWord() {
+  uint8_t buf[2] = {0};
+  readRegister(0x0740, buf, 2);
+  return ((uint16_t)buf[0] << 8) | buf[1];
+}
+
+void SX1262_BareMetal::setPacketLength(uint8_t payloadLen) {
+  uint8_t pktParams[6] = {0x00, 0x08, 0x00, payloadLen, 0x01, 0x00};
+  writeCommand(CMD_SET_PACKET_PARAMS, pktParams, 6);
+}
+
+bool SX1262_BareMetal::begin(float freqMHz, uint8_t sf, uint8_t bw, uint8_t cr, int8_t txPowerDbm) {
+  pinMode(_mosi, OUTPUT);
+  pinMode(_miso, INPUT);
+  pinMode(_sck, OUTPUT);
+  pinMode(_nss, OUTPUT);
+  pinMode(_rst, OUTPUT);
+  pinMode(_busy, INPUT);
+
+  digitalWrite(_nss, HIGH);
+  digitalWrite(_sck, LOW);
+
+  // 硬體復位
+  digitalWrite(_rst, LOW);
+  delay(20);
+  digitalWrite(_rst, HIGH);
+  delay(50);
+
+  if (!waitBusy(200)) return false;
+
+  // 進入 STDBY_RC
+  uint8_t stdbyMode = 0x00;
+  writeCommand(CMD_SET_STANDBY, &stdbyMode, 1);
+
+  // 驗證晶片存在 (預設 SyncWord 應為 0x1424)
+  if (readSyncWord() != 0x1424) {
+    return false;
+  }
+
+  // DC-DC 穩壓與全頻段校準
+  uint8_t regMode = 0x01;
+  writeCommand(CMD_SET_REGULATOR_MODE, &regMode, 1);
+  uint8_t calMask = 0x7F;
+  writeCommand(CMD_CALIBRATE, &calMask, 1);
+  delay(10);
+
+  // 設定 LoRa 封包模式
+  uint8_t pktType = 0x01;
+  writeCommand(CMD_SET_PACKET_TYPE, &pktType, 1);
+
+  // 設定射頻頻率
+  uint32_t rfFreq = (uint32_t)((freqMHz * 1000000.0) / (32000000.0 / 33554432.0));
+  uint8_t freqBuf[4] = {
+    (uint8_t)((rfFreq >> 24) & 0xFF),
+    (uint8_t)((rfFreq >> 16) & 0xFF),
+    (uint8_t)((rfFreq >> 8) & 0xFF),
+    (uint8_t)(rfFreq & 0xFF)
+  };
+  writeCommand(CMD_SET_RF_FREQUENCY, freqBuf, 4);
+
+  // 設定功率放大器 (SX1262 +22dBm 最佳配置) & 發射功率
+  if (txPowerDbm > 22) txPowerDbm = 22;
+  if (txPowerDbm < -9) txPowerDbm = -9;
+  uint8_t paConfig[4] = {0x04, 0x07, 0x00, 0x01};
+  writeCommand(CMD_SET_PA_CONFIG, paConfig, 4);
+  uint8_t txParams[2] = {(uint8_t)txPowerDbm, 0x04}; // RampTime 200us
+  writeCommand(CMD_SET_TX_PARAMS, txParams, 2);
+
+  // 設定 FIFO 基底位址
+  uint8_t baseAddr[2] = {0x00, 0x00};
+  writeCommand(CMD_SET_BUFFER_BASE_ADDR, baseAddr, 2);
+
+  // 調變參數 (低速優化 LDRO：當 SF>=11 且 BW=125kHz 時自動開啟)
+  uint8_t ldro = (sf >= 11 && bw == 0x04) ? 0x01 : 0x00;
+  uint8_t modParams[4] = {sf, bw, cr, ldro};
+  writeCommand(CMD_SET_MODULATION_PARAMS, modParams, 4);
+
+  // 預設接收最大封包長度 255
+  setPacketLength(0xFF);
+
+  // 私有網路 SyncWord 0x1424
+  uint8_t sw[2] = {0x14, 0x24};
+  writeRegister(0x0740, sw, 2);
+
+  // 啟用 DIO2 自動控制天線 RF Switch
+  uint8_t dio2Sw = 0x01;
+  writeCommand(CMD_SET_DIO2_AS_RF_SWITCH, &dio2Sw, 1);
+
+  // 啟用 TxDone (0x0001) | RxDone (0x0002) | CrcErr (0x0040)
+  uint8_t irqParams[8] = {0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  writeCommand(CMD_SET_DIO_IRQ_PARAMS, irqParams, 8);
+
+  startReceive();
+  return true;
+}
+
+void SX1262_BareMetal::startReceive() {
+  setPacketLength(0xFF);
+  uint8_t clrAll[2] = {0xFF, 0xFF};
+  writeCommand(CMD_CLR_IRQ_STATUS, clrAll, 2);
+
+  uint8_t rxTimeout[3] = {0xFF, 0xFF, 0xFF}; // 連續接收
+  writeCommand(CMD_SET_RX, rxTimeout, 3);
+}
+
+int SX1262_BareMetal::receivePacket(uint8_t* buffer, uint8_t maxLen, float* rssi, float* snr) {
+  uint8_t irqBuf[2] = {0};
+  readCommand(CMD_GET_IRQ_STATUS, irqBuf, 2);
+  uint16_t irqStatus = ((uint16_t)irqBuf[0] << 8) | irqBuf[1];
+
+  if (irqStatus & 0x0002) { // RxDone
+    uint8_t clrAll[2] = {0xFF, 0xFF};
+    writeCommand(CMD_CLR_IRQ_STATUS, clrAll, 2);
+
+    if (irqStatus & 0x0040) { // CrcErr
+      return -1;
+    }
+
+    uint8_t rxStatus[2] = {0};
+    readCommand(CMD_GET_RX_BUFFER_STATUS, rxStatus, 2);
+    uint8_t payloadLen = rxStatus[0];
+    uint8_t rxStartPtr = rxStatus[1];
+
+    if (rssi != nullptr || snr != nullptr) {
+      uint8_t pktStatus[3] = {0};
+      readCommand(CMD_GET_PACKET_STATUS, pktStatus, 3);
+      if (rssi) *rssi = -pktStatus[0] / 2.0;
+      if (snr)  *snr  = ((int8_t)pktStatus[1]) / 4.0;
+    }
+
+    uint8_t readLen = (payloadLen < maxLen) ? payloadLen : maxLen;
+    waitBusy();
+    digitalWrite(_nss, LOW);
+    delayMicroseconds(5);
+    spiTransfer(CMD_READ_BUFFER);
+    spiTransfer(rxStartPtr);
+    spiTransfer(0x00); // Status NOP
+    for (uint8_t i = 0; i < readLen; i++) {
+      buffer[i] = spiTransfer(0x00);
+    }
+    // 若實際封包比 maxLen 長，把剩餘位元組排空
+    for (uint8_t i = readLen; i < payloadLen; i++) {
+      spiTransfer(0x00);
+    }
+    delayMicroseconds(5);
+    digitalWrite(_nss, HIGH);
+    waitBusy();
+
+    return readLen;
+  }
+  return 0;
+}
+
+int SX1262_BareMetal::receiveString(String& outStr, float* rssi, float* snr) {
+  uint8_t buf[256] = {0};
+  int len = receivePacket(buf, 255, rssi, snr);
+  if (len > 0) {
+    buf[len] = '\0';
+    outStr = String((char*)buf);
+  }
+  return len;
+}
+
+bool SX1262_BareMetal::transmitPacket(const uint8_t* data, uint8_t len, uint32_t timeoutMs) {
+  uint8_t stdbyMode = 0x00;
+  writeCommand(CMD_SET_STANDBY, &stdbyMode, 1);
+
+  setPacketLength(len);
+
+  // 寫入 TX Buffer (Offset 0x00)
+  waitBusy();
+  digitalWrite(_nss, LOW);
+  delayMicroseconds(5);
+  spiTransfer(CMD_WRITE_BUFFER);
+  spiTransfer(0x00);
+  for (uint8_t i = 0; i < len; i++) {
+    spiTransfer(data[i]);
+  }
+  delayMicroseconds(5);
+  digitalWrite(_nss, HIGH);
+  waitBusy();
+
+  uint8_t clrAll[2] = {0xFF, 0xFF};
+  writeCommand(CMD_CLR_IRQ_STATUS, clrAll, 2);
+
+  // 啟動發射 (Timeout 設為 0 交由外部 millis 控管)
+  uint8_t txTimeout[3] = {0x00, 0x00, 0x00};
+  writeCommand(CMD_SET_TX, txTimeout, 3);
+
+  uint32_t start = millis();
+  bool txDone = false;
+  while (millis() - start < timeoutMs) {
+    uint8_t irqBuf[2] = {0};
+    readCommand(CMD_GET_IRQ_STATUS, irqBuf, 2);
+    uint16_t irqStatus = ((uint16_t)irqBuf[0] << 8) | irqBuf[1];
+    if (irqStatus & 0x0001) { // TxDone
+      txDone = true;
+      break;
+    }
+    delay(2);
+  }
+
+  startReceive(); // 發射結束自動切回連續接收模式
+  return txDone;
+}
+
+bool SX1262_BareMetal::transmitString(const String& text, uint32_t timeoutMs) {
+  return transmitPacket((const uint8_t*)text.c_str(), text.length(), timeoutMs);
+}
