@@ -1,0 +1,2 @@
+# SX1262_BareMetal
+適用於AMB82MINI的LORA腳位定義
